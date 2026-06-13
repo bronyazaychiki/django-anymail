@@ -1,7 +1,33 @@
+import importlib
+
 from django.conf import settings
 from django.core import checks
 
 from anymail.utils import get_anymail_setting
+
+
+def _get_resend_secret(setting_name):
+    """Return the value of a Resend signing secret from settings, or None.
+
+    Reads from both ANYMAIL dict and ANYMAIL_ prefix. Empty strings and None
+    are treated as unconfigured.
+    """
+    anymail_settings = getattr(settings, "ANYMAIL", {}) or {}
+    value = anymail_settings.get(setting_name)
+    if not value:
+        value = getattr(settings, f"ANYMAIL_{setting_name}", None)
+    if value in (None, ""):
+        return None
+    return value
+
+
+def _svix_is_installed():
+    """Return True if the svix package is importable."""
+    try:
+        importlib.import_module("svix.webhooks")
+    except ImportError:
+        return False
+    return True
 
 
 def check_deprecated_settings(app_configs, **kwargs):
@@ -57,6 +83,31 @@ def check_insecure_settings(app_configs, **kwargs):
                 "leak API keys and other sensitive data into logs or the console.",
                 hint="You should not use DEBUG_API_REQUESTS in production deployment.",
                 id="anymail.W002",
+            )
+        )
+
+    return errors
+
+
+def check_resend_svix_installed(app_configs, **kwargs):
+    """anymail.E004: svix is required when Resend signing secrets are configured."""
+    errors = []
+
+    signing_secret = _get_resend_secret("RESEND_SIGNING_SECRET")
+    inbound_secret = _get_resend_secret("RESEND_INBOUND_SECRET")
+
+    if (signing_secret or inbound_secret) and not _svix_is_installed():
+        errors.append(
+            checks.Error(
+                "You have configured a Resend webhook signing secret, but the"
+                " 'svix' package is not installed. Resend webhook signature"
+                " validation requires svix.",
+                hint=(
+                    "Install django-anymail with the resend extra:"
+                    " pip install 'django-anymail[resend]'"
+                    " (or install svix separately: pip install svix)."
+                ),
+                id="anymail.E004",
             )
         )
 

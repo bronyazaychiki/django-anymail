@@ -32,6 +32,13 @@ The svix package pulls in several other dependencies, so its use
 is optional in Anymail. See :ref:`resend-webhooks` below for details.
 To avoid installing svix with Anymail, just omit the ``[resend]`` option.
 
+Anymail includes a Django system check (``anymail.E004``) that will
+report an error at startup if you configure
+:setting:`RESEND_SIGNING_SECRET <ANYMAIL_RESEND_SIGNING_SECRET>` or
+:setting:`RESEND_INBOUND_SECRET <ANYMAIL_RESEND_INBOUND_SECRET>`
+without having svix installed. You can verify this at any time by running
+``python manage.py check``.
+
 
 Settings
 --------

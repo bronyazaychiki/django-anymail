@@ -1,7 +1,11 @@
 from django.apps import AppConfig
 from django.core import checks
 
-from .checks import check_deprecated_settings, check_insecure_settings
+from .checks import (
+    check_deprecated_settings,
+    check_insecure_settings,
+    check_resend_svix_installed,
+)
 
 
 class AnymailBaseConfig(AppConfig):
@@ -11,3 +15,4 @@ class AnymailBaseConfig(AppConfig):
     def ready(self):
         checks.register(check_deprecated_settings)
         checks.register(check_insecure_settings)
+        checks.register(check_resend_svix_installed)

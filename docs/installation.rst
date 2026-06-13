@@ -19,7 +19,9 @@ To use Anymail in your Django project:
    You can give one or more comma-separated, lowercase ESP names.
    (Most ESPs don't have additional requirements, so you can often
    just skip this. Or change your mind later. Anymail will let you know
-   if there are any missing dependencies when you try to use it.)
+   if there are any missing dependencies when you try to use it.
+   You can also run ``python manage.py check`` to detect some common
+   configuration problems early.)
 
 2. Edit your Django project's :file:`settings.py`, and add :mod:`anymail`
    to your :setting:`INSTALLED_APPS` (anywhere in the list):

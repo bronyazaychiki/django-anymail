@@ -252,6 +252,23 @@ Limitations and quirks
   (These prefixes are stripped as Mailgun prepares the message to send, so won't appear
   in your Mailgun API logs or the metadata that is sent to tracking webhooks.)
 
+**Custom header field name capitalization with merge_headers**
+  Anymail passes your :attr:`~anymail.message.AnymailMessage.extra_headers` and
+  :attr:`~anymail.message.AnymailMessage.merge_headers` field names to Mailgun using
+  the exact capitalization you supply. Email header field names are case-insensitive,
+  so this usually doesn't matter, but some downstream services look for a specific
+  capitalization (for example, Amazon SES's ``X-SES-MESSAGE-TAGS``).
+
+  In a :ref:`batch send <batch-send>`, a recipient's headers come from combining your
+  global :attr:`~anymail.message.AnymailMessage.extra_headers` with that recipient's
+  entry in :attr:`~anymail.message.AnymailMessage.merge_headers`. The field names are
+  matched case-insensitively when combining: a recipient's ``merge_headers`` value
+  overrides any global ``extra_headers`` value for the same field, and a recipient
+  without their own value gets the global value (or an empty string if there isn't
+  one). A header is never sent twice to the same recipient, even if it appears with
+  different capitalization in ``extra_headers`` and ``merge_headers``. (When the
+  capitalizations differ, the ``extra_headers`` spelling is the one used.)
+
 **Additional limitations on merge_data with template_id**
   If you are using Mailgun's stored handlebars templates (Anymail's
   :attr:`~anymail.message.AnymailMessage.template_id`), :attr:`~anymail.message.AnymailMessage.merge_data`

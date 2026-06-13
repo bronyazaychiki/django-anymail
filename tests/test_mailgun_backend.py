@@ -119,8 +119,10 @@ class MailgunBackendStandardEmailTests(MailgunBackendMockAPITestCase):
         )
         self.assertEqual(data["cc"], ["cc1@example.com", "Also CC <cc2@example.com>"])
         self.assertEqual(data["h:Reply-To"], "another@example.com")
-        self.assertEqual(data["h:X-My-Header"], "my value")
-        self.assertEqual(data["h:Message-Id"], "mycustommsgid@example.com")
+        # extra_headers field name casing is preserved as supplied by the caller
+        # (it is no longer forced to title-case):
+        self.assertEqual(data["h:x-my-header"], "my value")
+        self.assertEqual(data["h:Message-ID"], "mycustommsgid@example.com")
         # multiple recipients, but not a batch send:
         self.assertNotIn("recipient-variables", data)
 
@@ -732,6 +734,154 @@ class MailgunBackendAnymailFeatureTests(MailgunBackendMockAPITestCase):
                     "h:X-Custom": "custom-for-bob",
                     "h:X-No-Default": "",  # no default in extra_headers
                 },
+            },
+        )
+
+    def test_extra_headers_preserve_case(self):
+        # extra_headers field-name casing must be passed to Mailgun's "h:" form
+        # fields exactly as the caller supplied it (no longer forced to
+        # title-case), so headers like "X-SES-MESSAGE-TAGS" survive intact.
+        self.message.extra_headers = {
+            "X-SES-MESSAGE-TAGS": "key=value",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            "x-keep-lowercase": "kept lower",
+        }
+        self.message.send()
+        data = self.get_api_call_data()
+        self.assertEqual(data["h:X-SES-MESSAGE-TAGS"], "key=value")
+        self.assertEqual(
+            data["h:List-Unsubscribe-Post"], "List-Unsubscribe=One-Click"
+        )
+        self.assertEqual(data["h:x-keep-lowercase"], "kept lower")
+        # the old title-cased forms must not appear:
+        self.assertNotIn("h:X-Ses-Message-Tags", data)
+        self.assertNotIn("h:X-Keep-Lowercase", data)
+        # single recipient: not a batch send
+        self.assertNotIn("recipient-variables", data)
+        # the exact field name reaches the wire (form-urlencoded body):
+        body = self.get_api_prepared_request().body
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        self.assertIn("h%3AX-SES-MESSAGE-TAGS", body)
+        self.assertNotIn("h%3AX-Ses-Message-Tags", body)
+
+    def test_merge_headers_preserve_case(self):
+        # Batch merge_headers field-name casing is preserved in both the "h:"
+        # form fields and the recipient-variables keys -- which must match each
+        # other for Mailgun's %recipient.h:Field% substitution to resolve.
+        self.message.to = ["alice@example.com", "Bob <bob@example.com>"]
+        self.message.extra_headers = {"X-SES-MESSAGE-TAGS": "global=tag"}
+        self.message.merge_headers = {
+            "alice@example.com": {
+                "X-SES-MESSAGE-TAGS": "user=alice",
+                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+            },
+            "bob@example.com": {
+                "X-SES-MESSAGE-TAGS": "user=bob",
+            },
+        }
+        self.message.send()
+        data = self.get_api_call_data()
+        # form field uses caller's exact casing (matching the recipient var):
+        self.assertEqual(
+            data["h:X-SES-MESSAGE-TAGS"], "%recipient.h:X-SES-MESSAGE-TAGS%"
+        )
+        self.assertEqual(
+            data["h:List-Unsubscribe-Post"], "%recipient.h:List-Unsubscribe-Post%"
+        )
+        self.assertNotIn("h:X-Ses-Message-Tags", data)
+        self.assertJSONEqual(
+            data["recipient-variables"],
+            {
+                "alice@example.com": {
+                    "h:X-SES-MESSAGE-TAGS": "user=alice",
+                    "h:List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+                },
+                "bob@example.com": {
+                    "h:X-SES-MESSAGE-TAGS": "user=bob",
+                    # no value for this recipient, and no global default:
+                    "h:List-Unsubscribe-Post": "",
+                },
+            },
+        )
+
+    def test_merge_headers_case_insensitive(self):
+        # A header supplied with different casing globally vs. per-recipient
+        # (or across recipients) must collapse to a single "h:" field, so a
+        # recipient never receives two copies of it. The recipient-level value
+        # overrides the global default; recipients without an override use the
+        # global value (or empty string).
+        self.message.to = [
+            "alice@example.com",
+            "Bob <bob@example.com>",
+            "carol@example.com",
+        ]
+        self.message.extra_headers = {
+            "List-Unsubscribe": "<mailto:global@example.com>",
+        }
+        self.message.merge_headers = {
+            # different casing than the global extra_headers field name:
+            "alice@example.com": {"list-unsubscribe": "<https://example.com/a/>"},
+            # same casing as the global field name:
+            "bob@example.com": {"List-Unsubscribe": "<https://example.com/b/>"},
+            # carol: no override -> falls back to the global value
+        }
+        self.message.send()
+        data = self.get_api_call_data()
+        # exactly one canonical form field (global extra_headers casing wins):
+        self.assertEqual(
+            data["h:List-Unsubscribe"], "%recipient.h:List-Unsubscribe%"
+        )
+        self.assertNotIn("h:list-unsubscribe", data)
+        self.assertJSONEqual(
+            data["recipient-variables"],
+            {
+                "alice@example.com": {
+                    "h:List-Unsubscribe": "<https://example.com/a/>"
+                },
+                "bob@example.com": {
+                    "h:List-Unsubscribe": "<https://example.com/b/>"
+                },
+                "carol@example.com": {
+                    "h:List-Unsubscribe": "<mailto:global@example.com>"
+                },
+            },
+        )
+        # the duplicate (lower-cased) field never reaches the wire:
+        body = self.get_api_prepared_request().body
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        self.assertNotIn("h%3Alist-unsubscribe", body)
+
+    def test_extra_headers_unicode_values(self):
+        # Header *values* may contain non-ASCII; they must pass through
+        # unchanged (Mailgun encodes them for the wire). Include an attachment
+        # so the request body is multipart, to check the value on the wire.
+        self.message.extra_headers = {"X-Custom": "Grüße 🎉"}
+        self.message.attach("data.txt", b"hi", "text/plain")
+        self.message.send()
+        data = self.get_api_call_data()
+        self.assertEqual(data["h:X-Custom"], "Grüße 🎉")
+        body = self.get_api_prepared_request().body
+        # multipart body carries the field (with exact casing) and UTF-8 value:
+        self.assertIn(b'name="h:X-Custom"', body)
+        self.assertIn("Grüße 🎉".encode("utf-8"), body)
+
+    def test_merge_headers_unicode_values(self):
+        # Per-recipient header values may also contain non-ASCII.
+        self.message.to = ["alice@example.com", "Bob <bob@example.com>"]
+        self.message.merge_headers = {
+            "alice@example.com": {"X-Greeting": "Grüße 🎉"},
+            "bob@example.com": {"X-Greeting": "Привет"},
+        }
+        self.message.send()
+        data = self.get_api_call_data()
+        self.assertEqual(data["h:X-Greeting"], "%recipient.h:X-Greeting%")
+        self.assertJSONEqual(
+            data["recipient-variables"],
+            {
+                "alice@example.com": {"h:X-Greeting": "Grüße 🎉"},
+                "bob@example.com": {"h:X-Greeting": "Привет"},
             },
         )
 

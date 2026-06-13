@@ -273,37 +273,56 @@ class MailgunPayload(RequestsPayload):
 
         # (6) merge_headers --> Mailgun recipient_variables via 'h:'-prefixed keys
         if self.merge_headers:
+            # Email header field names are case-insensitive (RFC 5322), but the
+            # caller's casing is preserved in the generated 'h:' form fields and
+            # recipient-variables. Any 'h:' form fields already in self.data come
+            # from the global extra_headers (and the Reply-To special case); their
+            # casing is canonical, and their values are the per-recipient defaults.
+            # canonical_hkeys maps a lowercased field name to the single 'h:Field'
+            # data key used for it, so that a header supplied with differing case
+            # (e.g. 'List-Unsubscribe' globally and 'list-unsubscribe' for one
+            # recipient) collapses to one form field instead of being sent twice.
+            canonical_hkeys = {}  # lowercased field name -> 'h:Field' data key
+            global_header_values = {}  # 'h:Field' data key -> global default value
+            for data_key in self.data:
+                if data_key.startswith("h:"):
+                    field = data_key[len("h:") :]
+                    canonical_hkeys[field.lower()] = data_key
+                    global_header_values[data_key] = self.data[data_key]
 
-            def hkey(field_name):  # 'h:Field-Name'
-                return f"h:{field_name.title()}"
+            def hkey(field_name):  # canonical 'h:Field-Name' data key
+                # Reuse an already-seen casing (global, or an earlier recipient)
+                # for any case-insensitive match; otherwise keep the caller's case.
+                lowercased = field_name.lower()
+                if lowercased not in canonical_hkeys:
+                    canonical_hkeys[lowercased] = "h:%s" % field_name
+                return canonical_hkeys[lowercased]
 
-            merge_header_fields = flatset(
-                recipient_headers.keys()
+            # Canonical 'h:Field' key for every field used in any merge_headers:
+            merge_header_keys = {
+                hkey(field)
                 for recipient_headers in self.merge_headers.values()
-            )
+                for field in recipient_headers
+            }
             merge_header_defaults = {
-                # existing h:Field-Name value (from extra_headers), or empty string
-                field: self.data.get(hkey(field), "")
-                for field in merge_header_fields
+                # existing global h:Field value (from extra_headers), or empty
+                data_key: global_header_values.get(data_key, "")
+                for data_key in merge_header_keys
             }
             self.data.update(
                 # Set up 'h:Field-Name': '%recipient.h:Field-Name%' indirection
-                {
-                    hvar: f"%recipient.{hvar}%"
-                    for hvar in [hkey(field) for field in merge_header_fields]
-                }
+                # (replacing any literal global value now made per-recipient)
+                {data_key: f"%recipient.{data_key}%" for data_key in merge_header_keys}
             )
 
             for email in self.to_emails:
-                # Each recipient's recipient_variables needs _all_ merge header fields
+                # Each recipient's recipient_variables needs _all_ merge header
+                # fields. Resolve to canonical keys so a recipient repeating a
+                # header with different casing doesn't emit two copies of it.
                 recipient_headers = merge_header_defaults.copy()
-                recipient_headers.update(self.merge_headers.get(email, {}))
-                recipient_variables_for_headers = {
-                    hkey(field): value for field, value in recipient_headers.items()
-                }
-                recipient_variables.setdefault(email, {}).update(
-                    recipient_variables_for_headers
-                )
+                for field, value in self.merge_headers.get(email, {}).items():
+                    recipient_headers[hkey(field)] = value
+                recipient_variables.setdefault(email, {}).update(recipient_headers)
 
         # populate Mailgun params
         self.data.update({"v:%s" % key: value for key, value in custom_data.items()})
@@ -357,7 +376,11 @@ class MailgunPayload(RequestsPayload):
 
     def set_extra_headers(self, headers):
         for field, value in headers.items():
-            self.data["h:%s" % field.title()] = value
+            # Preserve the caller's header field name casing (don't force
+            # title-case), so e.g. "X-SES-MESSAGE-TAGS" isn't mangled to
+            # "X-Ses-Message-Tags". (headers is a case-insensitive dict, so it
+            # has already collapsed any fields that differ only in case.)
+            self.data["h:%s" % field] = value
 
     def set_text_body(self, body):
         self.data["text"] = body

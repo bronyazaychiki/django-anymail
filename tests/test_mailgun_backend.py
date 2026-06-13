@@ -68,6 +68,29 @@ class MailgunBackendStandardEmailTests(MailgunBackendMockAPITestCase):
         self.assertEqual(data["from"], ["from@example.com"])
         self.assertEqual(data["to"], ["to@example.com"])
 
+    @override_settings(
+        ANYMAIL={
+            "MAILGUN_API_KEY": "test_api_key",
+            "MAILGUN_REQUESTS_PROXIES": {"https": "https://proxy.example.com:3128"},
+            "MAILGUN_REQUESTS_VERIFY": False,
+        }
+    )
+    def test_requests_transport_params(self):
+        """ESP-specific REQUESTS_* settings reach requests without disturbing
+        the normal Mailgun payload (auth and form data)"""
+        self.message.send()
+        self.assert_esp_called("/example.com/messages")
+        self.assertEqual(
+            self.get_api_call_arg("proxies"),
+            {"https": "https://proxy.example.com:3128"},
+        )
+        self.assertEqual(self.get_api_call_arg("verify"), False)
+        # The regular Mailgun request is unchanged:
+        self.assertEqual(self.get_api_call_auth(), ("api", "test_api_key"))
+        data = self.get_api_call_data()
+        self.assertEqual(data["subject"], "Subject")
+        self.assertEqual(data["from"], ["from@example.com"])
+
     def test_name_addr(self):
         """Make sure RFC2822 name-addr format (with display-name) is allowed
 

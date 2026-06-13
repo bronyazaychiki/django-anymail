@@ -8,6 +8,12 @@ from .._version import __version__
 from ..exceptions import AnymailRequestsAPIError
 from .base import AnymailBaseBackend, BasePayload
 
+# Sentinel meaning "this transport setting was not configured." Intentionally
+# distinct from anymail.utils.UNSET, which get_anymail_setting treats as
+# "no default provided -> raise"; this one is safe to pass as a default and
+# get back unchanged when a setting is absent.
+_NOT_SET = object()
+
 
 class AnymailRequestsBackend(AnymailBaseBackend):
     """
@@ -20,6 +26,29 @@ class AnymailRequestsBackend(AnymailBaseBackend):
         self.timeout = get_anymail_setting(
             "requests_timeout", kwargs=kwargs, default=30
         )
+        # Optional params passed through to requests.Session.request for every
+        # API call. Each can be set globally (e.g., ANYMAIL["REQUESTS_VERIFY"]),
+        # per-ESP (e.g., ANYMAIL_MAILGUN_REQUESTS_VERIFY, which takes precedence
+        # over the global setting), or overridden by a get_connection() kwarg
+        # (e.g., requests_verify). Anything left unset is omitted entirely, so
+        # requests falls back to its own defaults.
+        self.session_request_params = {}
+        for requests_param, setting_name in (
+            ("proxies", "requests_proxies"),
+            ("verify", "requests_verify"),
+            ("cert", "requests_cert"),
+        ):
+            # Use the global setting (looked up without esp_name) as the default
+            # for the per-ESP/kwargs lookup, so precedence is kwarg > ESP > global.
+            global_default = get_anymail_setting(setting_name, default=_NOT_SET)
+            value = get_anymail_setting(
+                setting_name,
+                esp_name=self.esp_name,
+                kwargs=kwargs,
+                default=global_default,
+            )
+            if value is not _NOT_SET:
+                self.session_request_params[requests_param] = value
         super().__init__(**kwargs)
         self.session = None
 
@@ -92,6 +121,10 @@ class AnymailRequestsBackend(AnymailBaseBackend):
         """
         params = payload.get_request_params(self.api_url)
         params.setdefault("timeout", self.timeout)
+        for requests_param, value in self.session_request_params.items():
+            # proxies, verify, and/or cert from Anymail settings (see __init__).
+            # These are requests transport options, kept out of the payload itself.
+            params.setdefault(requests_param, value)
         try:
             response = self.session.request(**params)
         except requests.RequestException as err:

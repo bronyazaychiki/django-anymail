@@ -301,6 +301,47 @@ separate connection and read timeouts, or `None` to disable timeouts (not recomm
 See :ref:`requests:timeouts` in the Requests docs for more information.
 
 
+.. setting:: ANYMAIL_REQUESTS_PROXIES
+
+.. rubric:: REQUESTS_PROXIES
+
+For Requests-based Anymail backends, the proxy servers used for all API calls to your
+ESP. Set to a dict mapping protocol (or protocol and host) to the proxy URL, exactly as
+you would pass to the Requests ``proxies`` parameter. When unset (the default), Anymail
+passes nothing, so Requests applies its own behavior (including honoring any standard
+proxy environment variables). See :ref:`requests:proxies` in the Requests docs.
+
+
+.. setting:: ANYMAIL_REQUESTS_VERIFY
+
+.. rubric:: REQUESTS_VERIFY
+
+For Requests-based Anymail backends, controls TLS certificate verification for all API
+calls to your ESP, passed to the Requests ``verify`` parameter. Set to `False` to
+disable certificate verification (**not recommended**), or to the path of a CA bundle
+file or directory of trusted certificates. When unset (the default), Anymail passes
+nothing, so Requests verifies against its usual certificate authorities. See
+:ref:`requests:ssl-cert-verification` in the Requests docs.
+
+
+.. setting:: ANYMAIL_REQUESTS_CERT
+
+.. rubric:: REQUESTS_CERT
+
+For Requests-based Anymail backends, an optional client-side TLS certificate used for
+all API calls to your ESP, passed to the Requests ``cert`` parameter. Set to the path
+of a single file containing both the certificate and its private key, or to a 2-tuple
+of (certificate path, key path). When unset (the default), Anymail passes nothing. See
+:ref:`requests:client-side-certificates` in the Requests docs.
+
+These three settings (along with :setting:`REQUESTS_TIMEOUT <ANYMAIL_REQUESTS_TIMEOUT>`)
+can each be given globally as shown above, or for a single ESP using an
+``ANYMAIL_<ESP>_`` prefix (e.g., :setting:`!ANYMAIL_MAILGUN_REQUESTS_PROXIES`, which
+takes precedence over the global setting), or overridden for a particular connection by
+passing a lowercase keyword to :func:`~django.core.mail.get_connection`
+(e.g., ``get_connection(..., requests_verify=False)``).
+
+
 .. setting:: ANYMAIL_DEBUG_API_REQUESTS
 
 .. rubric:: DEBUG_API_REQUESTS

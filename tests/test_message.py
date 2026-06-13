@@ -3,7 +3,13 @@ from unittest.mock import patch
 from django.core.mail import EmailMultiAlternatives
 from django.test import SimpleTestCase
 
-from anymail.message import AnymailRecipientStatus, AnymailStatus, attach_inline_image
+from anymail.message import (
+    AnymailMessage,
+    AnymailRecipientStatus,
+    AnymailStatus,
+    attach_inline_image,
+)
+from anymail.utils import UNSET
 
 from .utils import AnymailTestMixin, sample_image_content
 
@@ -36,6 +42,18 @@ class InlineImageTests(AnymailTestMixin, SimpleTestCase):
             r"[\w.]+@example\.org",
             "Content-ID should be a valid Message-ID @example.org",
         )
+
+
+class AnymailMessageConstructorTests(AnymailTestMixin, SimpleTestCase):
+    def test_message_stream(self):
+        # message_stream can be set as a constructor kwarg
+        message = AnymailMessage(message_stream="broadcast")
+        self.assertEqual(message.message_stream, "broadcast")
+
+    def test_message_stream_default_unset(self):
+        # message_stream defaults to UNSET (so it doesn't override send defaults)
+        message = AnymailMessage()
+        self.assertIs(message.message_stream, UNSET)
 
 
 class AnymailStatusTests(AnymailTestMixin, SimpleTestCase):

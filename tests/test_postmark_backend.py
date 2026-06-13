@@ -702,6 +702,138 @@ class PostmarkBackendAnymailFeatureTests(PostmarkBackendMockAPITestCase):
             ],
         )
 
+    def test_message_stream(self):
+        self.message.message_stream = "broadcast"
+        self.message.send()
+        self.assert_esp_called("/email")
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "broadcast")
+
+    def test_message_stream_with_template(self):
+        message = AnymailMessage(
+            from_email="from@example.com",
+            to=["to@example.com"],
+            template_id=1234567,
+            message_stream="broadcast",
+        )
+        message.send()
+        self.assert_esp_called("/email/withTemplate/")
+        data = self.get_api_call_json()
+        self.assertEqual(data["TemplateId"], 1234567)
+        self.assertEqual(data["MessageStream"], "broadcast")
+
+    def test_message_stream_batch_send(self):
+        # message_stream must appear in each message of a batch send
+        self.set_mock_response(raw=self._mock_batch_response)
+        message = AnymailMessage(
+            from_email="from@example.com",
+            to=["alice@example.com", "Bob <bob@example.com>"],
+            subject="Test batch send",
+            body="Test body",
+            merge_data={},  # force batch send (without a template)
+            message_stream="broadcast",
+        )
+        message.send()
+        self.assert_esp_called("/email/batch")
+        data = self.get_api_call_json()
+        self.assertEqual(len(data), 2)
+        self.assertEqual(data[0]["To"], "alice@example.com")
+        self.assertEqual(data[0]["MessageStream"], "broadcast")
+        self.assertEqual(data[1]["To"], "Bob <bob@example.com>")
+        self.assertEqual(data[1]["MessageStream"], "broadcast")
+
+    def test_message_stream_batch_template(self):
+        # message_stream must appear in each message of a batch template send
+        self.set_mock_response(raw=self._mock_batch_response)
+        message = AnymailMessage(
+            from_email="from@example.com",
+            to=["alice@example.com", "Bob <bob@example.com>"],
+            template_id=1234567,
+            merge_data={
+                "alice@example.com": {"name": "Alice"},
+                "bob@example.com": {"name": "Bob"},
+            },
+            message_stream="broadcast",
+        )
+        message.send()
+        self.assert_esp_called("/email/batchWithTemplates")
+        data = self.get_api_call_json()
+        messages = data["Messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["To"], "alice@example.com")
+        self.assertEqual(messages[0]["MessageStream"], "broadcast")
+        self.assertEqual(messages[1]["To"], "Bob <bob@example.com>")
+        self.assertEqual(messages[1]["MessageStream"], "broadcast")
+
+    @override_settings(
+        ANYMAIL={
+            "POSTMARK_SERVER_TOKEN": "test_server_token",
+            "SEND_DEFAULTS": {"message_stream": "broadcast"},
+        }
+    )
+    def test_message_stream_send_defaults(self):
+        # message_stream can be set in global SEND_DEFAULTS
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "broadcast")
+
+        # ... and overridden on an individual message
+        self.message.message_stream = "transactional"
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "transactional")
+
+    @override_settings(
+        ANYMAIL={
+            "POSTMARK_SERVER_TOKEN": "test_server_token",
+            "POSTMARK_SEND_DEFAULTS": {"message_stream": "broadcast"},
+        }
+    )
+    def test_message_stream_esp_send_defaults(self):
+        # message_stream can be set in POSTMARK_SEND_DEFAULTS
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "broadcast")
+
+    @override_settings(
+        ANYMAIL={
+            "POSTMARK_SERVER_TOKEN": "test_server_token",
+            "SEND_DEFAULTS": {"message_stream": "broadcast"},
+        }
+    )
+    def test_message_stream_none_overrides_default(self):
+        # Explicit `None` on the message cancels a send default,
+        # so no MessageStream is sent (Postmark uses its account default).
+        self.message.message_stream = None
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertNotIn("MessageStream", data)
+
+    def test_message_stream_empty_string(self):
+        # An empty string is treated as "use Postmark's default"
+        # and is not sent to the API.
+        self.message.message_stream = ""
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertNotIn("MessageStream", data)
+
+    def test_message_stream_preserves_special_chars(self):
+        # A stream id containing spaces or non-ASCII characters must be
+        # passed through to Postmark unchanged (no local rewriting).
+        self.message.message_stream = "outbound stream ™"
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "outbound stream ™")
+
+    def test_message_stream_esp_extra_override(self):
+        # The legacy esp_extra={"MessageStream": ...} still works, and takes
+        # precedence over the message_stream attribute.
+        self.message.message_stream = "transactional"
+        self.message.esp_extra = {"MessageStream": "marketing"}
+        self.message.send()
+        data = self.get_api_call_json()
+        self.assertEqual(data["MessageStream"], "marketing")
+
     def test_default_omits_options(self):
         """Make sure by default we don't send any ESP-specific options.
 
@@ -717,6 +849,7 @@ class PostmarkBackendAnymailFeatureTests(PostmarkBackendMockAPITestCase):
         self.assertNotIn("TemplateModel", data)
         self.assertNotIn("TrackOpens", data)
         self.assertNotIn("TrackLinks", data)
+        self.assertNotIn("MessageStream", data)
 
     def test_esp_extra(self):
         self.message.esp_extra = {

@@ -274,6 +274,28 @@ an :ref:`unsupported feature <unsupported-features>` error.
         The sent message will be held for delivery by your ESP -- not locally by Anymail.
 
 
+    .. attribute:: message_stream
+
+        .. versionadded:: 15.1
+
+        If your ESP supports multiple message streams (or similar per-message
+        routing), you can set this to a `str` identifying the stream that should
+        handle the message. This overrides any default stream configured at your
+        ESP account level or in Anymail's :ref:`send defaults <send-defaults>`.
+
+        .. code-block:: python
+
+            message.message_stream = "broadcast"
+
+        Set :attr:`!message_stream` to ``None`` to cancel a stream defined in
+        Anymail's :ref:`send defaults <send-defaults>`, so that your ESP account's
+        default stream applies to this particular message.
+
+        ESP support for message streams varies. Be sure to check Anymail's docs
+        for your :ref:`specific ESP <supported-esps>`. (At present, Anymail
+        implements :attr:`!message_stream` only for Postmark.)
+
+
     .. attribute:: esp_extra
 
       Although Anymail normalizes common ESP features, many ESPs offer additional

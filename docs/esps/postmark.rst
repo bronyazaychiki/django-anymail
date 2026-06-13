@@ -85,8 +85,53 @@ Example:
 :ref:`global send defaults <send-defaults>` to apply it to all
 messages.)
 
+.. note::
+
+    Anymail has a dedicated
+    :attr:`~anymail.message.AnymailMessage.message_stream` attribute
+    (see :ref:`Message streams <postmark-message-stream>` below). It's usually
+    clearer to use that than ``esp_extra["MessageStream"]``, though both work.
+
 
 .. _email API: https://postmarkapp.com/developer/api/email-api
+
+
+.. _postmark-message-stream:
+
+Message streams
+---------------
+
+.. versionadded:: 15.1
+
+Postmark uses `message streams`_ to separate different types of email---for
+example, "transactional" and "broadcast" messages. To send a message through a
+particular stream, set the message's
+:attr:`~anymail.message.AnymailMessage.message_stream` to the stream's *ID*
+(which is not necessarily the same as its name):
+
+  .. code-block:: python
+
+      message.message_stream = "broadcast"
+
+If you don't set :attr:`~anymail.message.AnymailMessage.message_stream`, Postmark
+will route the message through your server's default stream. If you want a
+particular stream to apply to *all* of your messages, you can set it in Anymail's
+:ref:`global send defaults <send-defaults>`:
+
+  .. code-block:: python
+
+      # settings.py
+      ANYMAIL = {
+          # ...
+          "POSTMARK_SEND_DEFAULTS": {"message_stream": "broadcast"},
+      }
+
+An individual message can then override that default with a different stream id,
+or set ``message.message_stream = None`` to use Postmark's server default stream
+instead.
+
+.. _message streams:
+   https://postmarkapp.com/support/article/1115-getting-started-with-message-streams
 
 
 Limitations and quirks

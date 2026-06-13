@@ -33,6 +33,7 @@ class AnymailMessageMixin(EmailMessage):
         self.merge_global_data = kwargs.pop("merge_global_data", UNSET)
         self.merge_headers = kwargs.pop("merge_headers", UNSET)
         self.merge_metadata = kwargs.pop("merge_metadata", UNSET)
+        self.message_stream = kwargs.pop("message_stream", UNSET)
         self.anymail_status = AnymailStatus()
 
         super().__init__(*args, **kwargs)

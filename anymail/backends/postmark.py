@@ -414,6 +414,14 @@ class PostmarkPayload(RequestsPayload):
         # late-bind
         self.merge_headers = merge_headers
 
+    def set_message_stream(self, message_stream):
+        # An empty message_stream means "use the Postmark account default", so omit
+        # it from the payload. (An explicit `None` is handled as "cancel any send
+        # default" before reaching here.) Don't alter the stream id itself--it can
+        # legitimately contain spaces or non-ASCII characters.
+        if message_stream:
+            self.data["MessageStream"] = message_stream
+
     def set_esp_extra(self, extra):
         self.data.update(extra)
         # Special handling for 'server_token':

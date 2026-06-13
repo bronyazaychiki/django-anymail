@@ -20,8 +20,44 @@ class AnymailRequestsBackend(AnymailBaseBackend):
         self.timeout = get_anymail_setting(
             "requests_timeout", kwargs=kwargs, default=30
         )
+
+        # Transport-layer options: proxies, verify, cert.
+        # Each supports a global default (e.g., ANYMAIL_REQUESTS_PROXIES),
+        # an ESP-specific override (e.g., ANYMAIL_MAILGUN_REQUESTS_PROXIES),
+        # and a per-connection kwarg override (e.g., requests_proxies=...).
+        # None means "not set; let requests use its own defaults".
+        esp_name = self.esp_name
+        self.requests_proxies = self._resolve_transport_setting(
+            "requests_proxies", esp_name, kwargs
+        )
+        self.requests_verify = self._resolve_transport_setting(
+            "requests_verify", esp_name, kwargs
+        )
+        self.requests_cert = self._resolve_transport_setting(
+            "requests_cert", esp_name, kwargs
+        )
+
         super().__init__(**kwargs)
         self.session = None
+
+    @staticmethod
+    def _resolve_transport_setting(name, esp_name, kwargs):
+        """Resolve a requests transport setting with global/ESP/kwarg fallback.
+
+        Lookup order (first match wins):
+        1. kwargs[name] (e.g., get_connection(requests_verify=False))
+        2. ANYMAIL['<ESP>_<NAME>'] or ANYMAIL_<ESP>_<NAME>
+        3. ANYMAIL['<NAME>'] or ANYMAIL_<NAME>
+        4. None (not set; don't pass to requests)
+        """
+        # ESP-specific (also consumes kwargs if present)
+        esp_value = get_anymail_setting(
+            name, esp_name=esp_name, kwargs=kwargs, default=None
+        )
+        if esp_value is not None:
+            return esp_value
+        # Global fallback (kwargs already consumed above if present)
+        return get_anymail_setting(name, default=None)
 
     def open(self):
         if self.session:
@@ -92,6 +128,13 @@ class AnymailRequestsBackend(AnymailBaseBackend):
         """
         params = payload.get_request_params(self.api_url)
         params.setdefault("timeout", self.timeout)
+        # Transport-layer options (only passed when explicitly configured)
+        if self.requests_proxies is not None:
+            params.setdefault("proxies", self.requests_proxies)
+        if self.requests_verify is not None:
+            params.setdefault("verify", self.requests_verify)
+        if self.requests_cert is not None:
+            params.setdefault("cert", self.requests_cert)
         try:
             response = self.session.request(**params)
         except requests.RequestException as err:

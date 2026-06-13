@@ -301,6 +301,67 @@ separate connection and read timeouts, or `None` to disable timeouts (not recomm
 See :ref:`requests:timeouts` in the Requests docs for more information.
 
 
+.. setting:: ANYMAIL_REQUESTS_PROXIES
+
+.. rubric:: REQUESTS_PROXIES
+
+.. versionadded:: 13.0
+
+For Requests-based Anymail backends, a dict mapping protocol to proxy URL, passed as
+the ``proxies`` argument to :func:`requests.request`. Example::
+
+    ANYMAIL = {
+        "REQUESTS_PROXIES": {"https": "http://proxy.example.com:8080"},
+    }
+
+You can also set an ESP-specific proxy (e.g., ``ANYMAIL_MAILGUN_REQUESTS_PROXIES``),
+or override per-connection with
+``get_connection(..., requests_proxies={"https": "http://..."})``.
+When unset, no ``proxies`` argument is passed to requests (which uses the
+``HTTP_PROXY``/``HTTPS_PROXY`` environment variables by default).
+See :ref:`requests:proxies` in the Requests docs for more information.
+
+
+.. setting:: ANYMAIL_REQUESTS_VERIFY
+
+.. rubric:: REQUESTS_VERIFY
+
+.. versionadded:: 13.0
+
+For Requests-based Anymail backends, controls TLS certificate verification for API
+calls to your ESP. Set to `True` (the requests default), `False` to disable
+verification (not recommended), or a path to a CA bundle. Example::
+
+    ANYMAIL = {
+        "REQUESTS_VERIFY": False,  # disable TLS verification
+    }
+
+You can also set an ESP-specific value (e.g., ``ANYMAIL_MAILGUN_REQUESTS_VERIFY``),
+or override per-connection with ``get_connection(..., requests_verify=False)``.
+When unset, requests uses its own default (verify=True).
+See :ref:`requests:verification` in the Requests docs for more information.
+
+
+.. setting:: ANYMAIL_REQUESTS_CERT
+
+.. rubric:: REQUESTS_CERT
+
+.. versionadded:: 13.0
+
+For Requests-based Anymail backends, a client-side certificate to use for API calls
+to your ESP. Can be a path to a certificate file, or a ``(cert, key)`` tuple.
+Example::
+
+    ANYMAIL = {
+        "REQUESTS_CERT": ("/path/to/client.cert", "/path/to/client.key"),
+    }
+
+You can also set an ESP-specific value (e.g., ``ANYMAIL_MAILGUN_REQUESTS_CERT``),
+or override per-connection with ``get_connection(..., requests_cert="/path/...")``.
+When unset, no client certificate is used.
+See :ref:`requests:client-side-certificates` in the Requests docs for more information.
+
+
 .. setting:: ANYMAIL_DEBUG_API_REQUESTS
 
 .. rubric:: DEBUG_API_REQUESTS

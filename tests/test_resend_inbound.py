@@ -1,8 +1,11 @@
+import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from textwrap import dedent
-from unittest import skipIf, skipUnless
+from unittest import mock, skipIf, skipUnless
 from unittest.mock import ANY
 
+import requests
 import responses
 from django.test import override_settings, tag
 from responses.matchers import header_matcher
@@ -14,6 +17,7 @@ from anymail.exceptions import (
 )
 from anymail.inbound import AnymailInboundMessage
 from anymail.signals import AnymailInboundEvent
+from anymail.webhooks import resend as resend_webhooks
 from anymail.webhooks.resend import ResendInboundWebhookView
 
 from .test_resend_webhooks import SVIX_INSTALLED, ResendWebhookTestCase, svix_secret
@@ -23,6 +27,18 @@ from .webhook_cases import WebhookBasicAuthTestCase
 TEST_EMAIL_ID = "56761188-7520-42d8-8898-ff6fc54ce618"
 TEST_API_URL = f"https://api.resend.com/emails/receiving/{TEST_EMAIL_ID}"
 TEST_INBOUND_SECRET = svix_secret("TEST_INBOUND_SECRET") if SVIX_INSTALLED else None
+
+# A minimal, valid raw MIME message used by several download tests:
+SIMPLE_RAW_MIME = (
+    "From: Sender <from@example.com>\r\n"
+    "To: recipient@example.org\r\n"
+    "Subject: Raw subject\r\n"
+    "Message-ID: <raw@example.com>\r\n"
+    "MIME-Version: 1.0\r\n"
+    "Content-Type: text/plain\r\n"
+    "\r\n"
+    "Raw body\r\n"
+).encode("utf-8")
 
 
 @tag("resend")
@@ -52,8 +68,7 @@ class ResendInboundTestCase(ResendWebhookTestCase):
         }
 
         # Raw MIME representation of the full email:
-        raw_mime = dedent(
-            """\
+        raw_mime = dedent("""\
             From: Sender Name <from@example.com>
             To: recipient@example.org
             Subject: Testing Resend inbound
@@ -71,8 +86,7 @@ class ResendInboundTestCase(ResendWebhookTestCase):
 
             <p>Hello, world!</p>
             --boundary--
-        """
-        ).replace("\n", "\r\n")
+        """).replace("\n", "\r\n")
 
         raw_mime_url = "https://cdn.example.com/raw/email.eml?token=abc123"
 
@@ -377,6 +391,528 @@ class ResendInboundTestCase(ResendWebhookTestCase):
         self.assertEqual(inline.get_filename(), "image.png")
         self.assertEqual(inline.get_content_type(), "image/png")
         self.assertEqual(inline.get_content_bytes(), image_content)
+
+    # --- Helpers for the download-link tests below ---
+
+    def _minimal_event(self, email_id=TEST_EMAIL_ID):
+        return {
+            "type": "email.received",
+            "created_at": "2024-02-22T23:41:12.126Z",
+            "data": {"email_id": email_id},
+        }
+
+    def _metadata(self, **overrides):
+        """A baseline email-metadata API response, with field overrides."""
+        data = {
+            "id": TEST_EMAIL_ID,
+            "from": "from@example.com",
+            "to": ["to@example.org"],
+            "cc": [],
+            "bcc": [],
+            "reply_to": [],
+            "subject": "Subject",
+            "html": None,
+            "text": None,
+            "headers": {},
+            "attachments": [],
+        }
+        data.update(overrides)
+        return data
+
+    def _request_for(self, url_substring):
+        """Return the single recorded request whose URL contains url_substring."""
+        matches = [
+            call.request
+            for call in responses.calls
+            if url_substring in call.request.url
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            msg="expected exactly one request containing %r, got %r"
+            % (url_substring, [call.request.url for call in responses.calls]),
+        )
+        return matches[0]
+
+    @contextmanager
+    def _spy_requests_get(self):
+        """Spy on the requests.get used by the webhook (still calls the real one)."""
+        real_get = resend_webhooks.requests.get
+        with mock.patch.object(
+            resend_webhooks.requests, "get", wraps=real_get
+        ) as mock_get:
+            yield mock_get
+
+    # --- Timeout (ANYMAIL_REQUESTS_TIMEOUT) ---
+
+    @responses.activate
+    def test_requests_timeout_applied_to_metadata_and_raw(self):
+        """Metadata and raw MIME downloads use ANYMAIL_REQUESTS_TIMEOUT."""
+        raw_url = "https://api.resend.com/inbound/raw/sample.eml"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": raw_url}),
+        )
+        responses.add(
+            responses.GET, raw_url, content_type="message/rfc822", body=SIMPLE_RAW_MIME
+        )
+
+        with override_settings(ANYMAIL_REQUESTS_TIMEOUT=42):
+            with self._spy_requests_get() as mock_get:
+                response = self.client_post_signed(
+                    "/anymail/resend/inbound/", self._minimal_event()
+                )
+
+        self.assertEqual(response.status_code, 200)
+        timeouts = [call.kwargs.get("timeout") for call in mock_get.call_args_list]
+        self.assertEqual(timeouts, [42, 42])
+
+    @responses.activate
+    def test_requests_timeout_applied_to_attachment(self):
+        """Attachment downloads use ANYMAIL_REQUESTS_TIMEOUT."""
+        att_url = "https://api.resend.com/inbound/attachments/att-1"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "test.txt",
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "download_url": att_url,
+                    }
+                ]
+            ),
+        )
+        responses.add(
+            responses.GET, att_url, content_type="text/plain", body=b"attached"
+        )
+
+        with override_settings(ANYMAIL_REQUESTS_TIMEOUT=7):
+            with self._spy_requests_get() as mock_get:
+                response = self.client_post_signed(
+                    "/anymail/resend/inbound/", self._minimal_event()
+                )
+
+        self.assertEqual(response.status_code, 200)
+        timeouts = [call.kwargs.get("timeout") for call in mock_get.call_args_list]
+        self.assertEqual(timeouts, [7, 7])
+
+    @responses.activate
+    def test_requests_timeout_none_means_no_timeout(self):
+        """ANYMAIL_REQUESTS_TIMEOUT=None imposes no timeout (passes timeout=None)."""
+        raw_url = "https://api.resend.com/inbound/raw/sample.eml"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": raw_url}),
+        )
+        responses.add(
+            responses.GET, raw_url, content_type="message/rfc822", body=SIMPLE_RAW_MIME
+        )
+
+        with override_settings(ANYMAIL_REQUESTS_TIMEOUT=None):
+            with self._spy_requests_get() as mock_get:
+                response = self.client_post_signed(
+                    "/anymail/resend/inbound/", self._minimal_event()
+                )
+
+        self.assertEqual(response.status_code, 200)
+        timeouts = [call.kwargs.get("timeout") for call in mock_get.call_args_list]
+        self.assertEqual(timeouts, [None, None])
+
+    @responses.activate
+    def test_requests_timeout_defaults_to_30(self):
+        """Without an explicit setting, downloads use the default 30s timeout."""
+        raw_url = "https://api.resend.com/inbound/raw/sample.eml"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": raw_url}),
+        )
+        responses.add(
+            responses.GET, raw_url, content_type="message/rfc822", body=SIMPLE_RAW_MIME
+        )
+
+        with self._spy_requests_get() as mock_get:
+            response = self.client_post_signed(
+                "/anymail/resend/inbound/", self._minimal_event()
+            )
+
+        self.assertEqual(response.status_code, 200)
+        timeouts = [call.kwargs.get("timeout") for call in mock_get.call_args_list]
+        self.assertEqual(timeouts, [30, 30])
+
+    # --- Authentication of raw MIME / attachment download URLs ---
+
+    @responses.activate
+    def test_raw_mime_relative_url_authenticated(self):
+        """A relative raw download_url is resolved against RESEND_API_URL and authed."""
+        # Relative path (no scheme/host) must join to the configured API host:
+        resolved = "https://api.resend.com/inbound/raw/sample.eml"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": "inbound/raw/sample.eml"}),
+        )
+        responses.add(
+            responses.GET, resolved, content_type="message/rfc822", body=SIMPLE_RAW_MIME
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        raw_request = self._request_for("inbound/raw/sample.eml")
+        self.assertEqual(raw_request.url, resolved)  # correctly joined
+        self.assertEqual(raw_request.headers["Authorization"], "Bearer test-api-key")
+
+    @responses.activate
+    def test_raw_mime_third_party_url_not_authenticated(self):
+        """A third-party (presigned) raw download_url must NOT receive the API key."""
+        raw_url = "https://cdn.example.com/raw/sample.eml?token=presigned-token"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": raw_url}),
+        )
+        responses.add(
+            responses.GET, raw_url, content_type="message/rfc822", body=SIMPLE_RAW_MIME
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        raw_request = self._request_for("cdn.example.com")
+        self.assertNotIn("Authorization", raw_request.headers)
+        # ... but the message was still parsed from the downloaded raw MIME:
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        self.assertEqual(message.subject, "Raw subject")
+
+    @responses.activate
+    def test_attachment_same_host_absolute_url_authenticated(self):
+        """A same-host attachment download_url gets the API key."""
+        att_url = "https://api.resend.com/inbound/attachments/att-1"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "test.txt",
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "download_url": att_url,
+                    }
+                ]
+            ),
+        )
+        responses.add(
+            responses.GET, att_url, content_type="text/plain", body=b"attached"
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        att_request = self._request_for("attachments/att-1")
+        self.assertEqual(att_request.headers["Authorization"], "Bearer test-api-key")
+
+    @responses.activate
+    def test_attachment_relative_url_authenticated(self):
+        """A relative attachment download_url is joined to RESEND_API_URL and authed."""
+        resolved = "https://api.resend.com/inbound/attachments/att-1"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "test.txt",
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "download_url": "/inbound/attachments/att-1",
+                    }
+                ]
+            ),
+        )
+        responses.add(
+            responses.GET, resolved, content_type="text/plain", body=b"attached"
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        att_request = self._request_for("attachments/att-1")
+        self.assertEqual(att_request.url, resolved)
+        self.assertEqual(att_request.headers["Authorization"], "Bearer test-api-key")
+
+    @responses.activate
+    def test_attachment_third_party_url_not_authenticated(self):
+        """A third-party attachment download_url must NOT receive the API key."""
+        att_url = "https://cdn.example.com/att-1?token=presigned-token"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "test.txt",
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "download_url": att_url,
+                    }
+                ]
+            ),
+        )
+        responses.add(
+            responses.GET, att_url, content_type="text/plain", body=b"attached"
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        att_request = self._request_for("cdn.example.com")
+        self.assertNotIn("Authorization", att_request.headers)
+
+    @responses.activate
+    def test_custom_api_url_relative_download_authenticated(self):
+        """Downloads are joined against a custom RESEND_API_URL and authed by host."""
+        custom_base = "https://eu.resend.example/v9/"
+        metadata_url = f"{custom_base}emails/receiving/{TEST_EMAIL_ID}"
+        resolved_raw = f"{custom_base}raw/sample.eml"
+        with override_settings(ANYMAIL_RESEND_API_URL=custom_base):
+            responses.add(
+                responses.GET,
+                metadata_url,
+                match=[header_matcher({"Authorization": "Bearer test-api-key"})],
+                json=self._metadata(raw={"download_url": "raw/sample.eml"}),
+            )
+            responses.add(
+                responses.GET,
+                resolved_raw,
+                content_type="message/rfc822",
+                body=SIMPLE_RAW_MIME,
+            )
+
+            response = self.client_post_signed(
+                "/anymail/resend/inbound/", self._minimal_event()
+            )
+            self.assertEqual(response.status_code, 200)
+
+            raw_request = self._request_for("raw/sample.eml")
+            self.assertEqual(raw_request.url, resolved_raw)
+            self.assertEqual(
+                raw_request.headers["Authorization"], "Bearer test-api-key"
+            )
+
+    # --- Inline attachment content (no download needed) ---
+
+    @responses.activate
+    def test_attachment_inline_base64_content(self):
+        """Attachments carrying base64 content are built without a download."""
+        image_content = sample_image_content()
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "image.png",
+                        "content_type": "image/png",
+                        "content_id": "img001",
+                        # Inline base64 content; no download_url:
+                        "base64": base64.b64encode(image_content).decode("ascii"),
+                    }
+                ]
+            ),
+        )
+
+        # No download is registered: if the code attempted one, responses would
+        # raise ConnectionError and the webhook would fail.
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        inline = message.content_id_map["img001"]
+        self.assertEqual(inline.get_filename(), "image.png")
+        self.assertEqual(inline.get_content_type(), "image/png")
+        self.assertEqual(inline.get_content_bytes(), image_content)
+        # Exactly one request (the metadata fetch); no attachment download:
+        self.assertEqual(len(responses.calls), 1)
+
+    @responses.activate
+    def test_attachment_inline_plain_content(self):
+        """Attachments carrying plain `content` are built without a download."""
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "note.txt",
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "content": "Hello inline attachment",
+                    }
+                ]
+            ),
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        attachments = message.attachments
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "note.txt")
+        self.assertEqual(attachments[0].get_content_text(), "Hello inline attachment")
+        self.assertEqual(len(responses.calls), 1)
+
+    @responses.activate
+    def test_attachment_inline_message_rfc822_parsed_recursively(self):
+        """An inline message/rfc822 attachment is parsed recursively, no download."""
+        email_content = sample_email_content()
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": "original.eml",
+                        "content_type": "message/rfc822",
+                        "content_id": None,
+                        "base64": base64.b64encode(email_content).decode("ascii"),
+                    }
+                ]
+            ),
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        attachments = message.attachments
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_content_type(), "message/rfc822")
+        self.assertEqualIgnoringHeaderFolding(
+            attachments[0].get_content_bytes(), email_content
+        )
+        self.assertEqual(len(responses.calls), 1)
+
+    @responses.activate
+    def test_attachment_unicode_filename_preserved(self):
+        """Unicode attachment filenames survive construction from parsed fields."""
+        filename = "réçu détaillé café.txt"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                attachments=[
+                    {
+                        "id": "att-1",
+                        "filename": filename,
+                        "content_type": "text/plain",
+                        "content_id": None,
+                        "content": "body",
+                    }
+                ]
+            ),
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        self.assertEqual(message.attachments[0].get_filename(), filename)
+
+    # --- Empty cc/bcc and reply_to preservation (parsed-fields path) ---
+
+    @responses.activate
+    def test_parsed_fields_empty_cc_bcc_and_reply_to(self):
+        """Empty cc/bcc yield no addresses; reply_to is applied."""
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(
+                cc=[],
+                bcc=[],
+                reply_to=["reply@example.com"],
+                subject="No cc/bcc",
+            ),
+        )
+
+        response = self.client_post_signed(
+            "/anymail/resend/inbound/", self._minimal_event()
+        )
+        self.assertEqual(response.status_code, 200)
+
+        message = self.get_kwargs(self.inbound_handler)["event"].message
+        self.assertEqual(message.cc, [])
+        self.assertEqual(message.bcc, [])
+        self.assertEqual(message["Reply-To"], "reply@example.com")
+
+    # --- Download failures must error (for retry) without leaking secrets ---
+
+    @responses.activate
+    def test_download_failure_raises_without_leaking_token_or_key(self):
+        """A failed download raises (so Resend retries) but hides token and key."""
+        token = "super-secret-presigned-token"
+        raw_url = f"https://cdn.example.com/raw/sample.eml?token={token}"
+        responses.add(
+            responses.GET,
+            TEST_API_URL,
+            json=self._metadata(raw={"download_url": raw_url}),
+        )
+        responses.add(responses.GET, raw_url, status=404)
+
+        with self.assertRaises(requests.HTTPError) as cm:
+            self.client_post_signed("/anymail/resend/inbound/", self._minimal_event())
+
+        message = str(cm.exception)
+        # The download failure surfaces (causing a 5xx -> Resend retry) ...
+        self.assertIn("cdn.example.com", message)
+        # ... but neither the download token nor the API key leak:
+        self.assertNotIn(token, message)
+        self.assertNotIn("token=", message)
+        self.assertNotIn("test-api-key", message)
+        # The original (token-bearing) exception is dropped from the chain:
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertTrue(cm.exception.__suppress_context__)
+
+    @responses.activate
+    def test_metadata_fetch_failure_raises_without_leaking_key(self):
+        """A failed metadata fetch raises, without leaking the API key."""
+        responses.add(responses.GET, TEST_API_URL, status=500)
+
+        with self.assertRaises(requests.HTTPError) as cm:
+            self.client_post_signed("/anymail/resend/inbound/", self._minimal_event())
+        self.assertNotIn("test-api-key", str(cm.exception))
 
     def test_misconfigured_tracking(self):
         """Error if a tracking webhook event is posted to the inbound URL."""

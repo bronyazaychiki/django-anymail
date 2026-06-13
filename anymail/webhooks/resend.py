@@ -1,6 +1,6 @@
 import json
 from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -233,6 +233,14 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
         )
         if not self.api_url.endswith("/"):
             self.api_url += "/"
+        # Honor the same REQUESTS_TIMEOUT setting used by Anymail's send backends
+        # for every API call made while fetching an inbound message. An explicit
+        # None means "no timeout" (wait indefinitely).
+        self.timeout = get_anymail_setting(
+            "requests_timeout",
+            kwargs=kwargs,
+            default=30,
+        )
 
     def parse_events(self, request):
         esp_event = json.loads(request.body.decode("utf-8"))
@@ -273,27 +281,27 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
 
     def _fetch_inbound_email(self, email_id):
         """Fetch full email content from Resend API and return AnymailInboundMessage."""
+        # The email metadata endpoint is always served from the Resend API,
+        # so it always requires the API key.
         url = urljoin(self.api_url, f"emails/receiving/{email_id}")
-        response = requests.get(
-            url, headers={"Authorization": f"Bearer {self.api_key}"}
-        )
-        response.raise_for_status()
+        response = self._get(url, authenticate=True)
         data = response.json()
 
-        # Prefer raw MIME when available (more complete representation)
+        # Prefer raw MIME when available (the most complete representation).
         raw = data.get("raw") or {}
         raw_url = raw.get("download_url")
         if raw_url:
-            raw_response = requests.get(raw_url)
-            raw_response.raise_for_status()
+            raw_response = self._download(raw_url)
             return AnymailInboundMessage.parse_raw_mime_bytes(raw_response.content)
 
-        # Fall back to constructing from parsed fields
+        # Otherwise, construct the message from Resend's parsed fields.
         headers = []
         esp_headers = data.get("headers") or {}
         if isinstance(esp_headers, dict):
             for name, value in esp_headers.items():
                 if isinstance(value, list):
+                    # A header that appears multiple times (e.g., Received)
+                    # arrives as a list of values.
                     for v in value:
                         headers.append((name, v))
                 else:
@@ -326,16 +334,91 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
         return message
 
     def _fetch_attachment(self, attachment):
-        """Download attachment content and return as AnymailInboundMessage attachment."""
-        url = attachment["download_url"]
-        response = requests.get(url)
-        response.raise_for_status()
-        content_type = response.headers.get("Content-Type") or attachment.get(
-            "content_type", "application/octet-stream"
-        )
+        """Return an AnymailInboundMessage attachment for a Resend attachment object.
+
+        If the attachment object carries its content inline -- either a `base64`
+        field (base64-encoded) or a plain `content` field -- it is used directly,
+        without an extra download. Otherwise the content is downloaded from
+        `download_url`. In every case a `message/rfc822` attachment is parsed
+        recursively (by AnymailInboundMessage.construct_attachment).
+        """
+        if "base64" in attachment:
+            content = attachment["base64"]
+            base64 = True
+            content_type = attachment.get("content_type") or "application/octet-stream"
+        elif "content" in attachment:
+            content = attachment["content"]
+            base64 = False
+            content_type = attachment.get("content_type") or "application/octet-stream"
+        else:
+            response = self._download(attachment["download_url"])
+            content = response.content
+            base64 = False
+            # Prefer the response Content-Type (it includes charset); fall back
+            # to the attachment's declared content_type.
+            content_type = response.headers.get("Content-Type") or attachment.get(
+                "content_type", "application/octet-stream"
+            )
+
         return AnymailInboundMessage.construct_attachment(
             content_type=content_type,
-            content=response.content,
+            content=content,
+            base64=base64,
             filename=attachment.get("filename"),
             content_id=attachment.get("content_id"),
         )
+
+    def _download(self, url):
+        """GET a raw-MIME or attachment URL and return the requests.Response.
+
+        `url` may be an absolute URL or a path relative to RESEND_API_URL (it is
+        resolved against RESEND_API_URL either way). The API key is sent only
+        when the resolved URL is on the same host as RESEND_API_URL; it is never
+        sent to a third-party presigned download URL.
+        """
+        url = urljoin(self.api_url, url)
+        return self._get(url, authenticate=self._is_resend_api_url(url))
+
+    def _get(self, url, *, authenticate):
+        """GET `url`, honoring the ANYMAIL_REQUESTS_TIMEOUT setting.
+
+        A timeout of None means no timeout (wait indefinitely). When
+        `authenticate` is true, the Resend API key is sent as a Bearer token.
+
+        A failed request raises (so the webhook returns a 5xx error and Resend
+        retries), but the raised exception never includes the request URL's query
+        string -- which may contain a download token -- or the API key.
+        """
+        headers = {"Authorization": f"Bearer {self.api_key}"} if authenticate else {}
+        try:
+            response = requests.get(url, headers=headers, timeout=self.timeout)
+            response.raise_for_status()
+        except requests.RequestException as error:
+            # Re-raise the same kind of error, but with a sanitized message:
+            # the original text can include the full URL (with a download token)
+            # and we must not leak that into exceptions or logs. `from None`
+            # drops the original exception (and its message) from the chain.
+            raise type(error)(
+                f"Error fetching Resend inbound data from {self._safe_url(url)}"
+            ) from None
+        return response
+
+    def _is_resend_api_url(self, url):
+        """True if `url` shares a host (netloc) with the configured RESEND_API_URL.
+
+        Used to decide whether a raw-MIME or attachment download URL should carry
+        the API key. Resend may return either a same-host API download URL (which
+        needs authentication) or a third-party presigned URL (which must not
+        receive the API key).
+        """
+        return urlsplit(url).netloc.lower() == urlsplit(self.api_url).netloc.lower()
+
+    @staticmethod
+    def _safe_url(url):
+        """Return `url` stripped of its query string and fragment.
+
+        Resend download URLs carry access tokens in the query string, which must
+        not appear in error messages or debug output.
+        """
+        split = urlsplit(url)
+        return urlunsplit((split.scheme, split.netloc, split.path, "", ""))

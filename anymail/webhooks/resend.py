@@ -1,6 +1,6 @@
 import json
 from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -233,6 +233,72 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
         )
         if not self.api_url.endswith("/"):
             self.api_url += "/"
+        self.timeout = get_anymail_setting(
+            "requests_timeout", kwargs=kwargs, default=30
+        )
+
+    def _api_url_netloc(self):
+        """Return the netloc (host[:port]) of the configured API URL."""
+        return urlparse(self.api_url).netloc
+
+    def _resolve_url(self, url):
+        """Resolve a URL that may be absolute or relative to self.api_url."""
+        if url.startswith(("http://", "https://")):
+            return url
+        return urljoin(self.api_url, url)
+
+    def _is_same_host_as_api(self, url):
+        """Return True if url has the same host (netloc) as the configured API URL."""
+        return urlparse(url).netloc == self._api_url_netloc()
+
+    def _request(self, url, *, auth=False):
+        """Perform an HTTP GET with the configured timeout.
+
+        If auth is True, include the Bearer Authorization header.
+        Raises requests.HTTPError on non-2xx responses. The timeout
+        follows ANYMAIL_REQUESTS_TIMEOUT (default 30s); when set to None,
+        no timeout is imposed.
+
+        To avoid leaking tokens or API keys into logs/exceptions, error
+        messages strip query parameters from the URL and never include
+        the Authorization header value.
+        """
+        headers = {}
+        if auth:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        try:
+            response = requests.get(url, headers=headers, timeout=self.timeout)
+        except requests.RequestException as err:
+            self._sanitize_request_error(err, url)
+            raise
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as err:
+            self._sanitize_request_error(err, url)
+            raise
+        return response
+
+    @staticmethod
+    def _sanitize_request_error(err, url):
+        """Mutate err.args in place to strip query params from the URL.
+
+        This avoids leaking download tokens or API keys that may appear in
+        URL query strings into exception tracebacks or log output. If the
+        URL has no query string, no change is made.
+        """
+        parsed = urlparse(url)
+        if not parsed.query:
+            return
+        original_url = parsed.geturl()
+        sanitized_url = parsed._replace(query="...").geturl()
+        if err.args:
+            new_args = tuple(
+                arg.replace(original_url, sanitized_url)
+                if isinstance(arg, str) and original_url in arg
+                else arg
+                for arg in err.args
+            )
+            err.args = new_args
 
     def parse_events(self, request):
         esp_event = json.loads(request.body.decode("utf-8"))
@@ -274,18 +340,19 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
     def _fetch_inbound_email(self, email_id):
         """Fetch full email content from Resend API and return AnymailInboundMessage."""
         url = urljoin(self.api_url, f"emails/receiving/{email_id}")
-        response = requests.get(
-            url, headers={"Authorization": f"Bearer {self.api_key}"}
-        )
-        response.raise_for_status()
+        response = self._request(url, auth=True)
         data = response.json()
 
         # Prefer raw MIME when available (more complete representation)
         raw = data.get("raw") or {}
         raw_url = raw.get("download_url")
         if raw_url:
-            raw_response = requests.get(raw_url)
-            raw_response.raise_for_status()
+            raw_url = self._resolve_url(raw_url)
+            # Authenticate only when the download URL targets the same host
+            # as the configured API (e.g., a custom RESEND_API_URL). Third-party
+            # presigned URLs must not receive our Bearer token.
+            auth = self._is_same_host_as_api(raw_url)
+            raw_response = self._request(raw_url, auth=auth)
             return AnymailInboundMessage.parse_raw_mime_bytes(raw_response.content)
 
         # Fall back to constructing from parsed fields
@@ -326,16 +393,54 @@ class ResendInboundWebhookView(SvixWebhookValidationMixin, AnymailBaseWebhookVie
         return message
 
     def _fetch_attachment(self, attachment):
-        """Download attachment content and return as AnymailInboundMessage attachment."""
-        url = attachment["download_url"]
-        response = requests.get(url)
-        response.raise_for_status()
-        content_type = response.headers.get("Content-Type") or attachment.get(
-            "content_type", "application/octet-stream"
-        )
+        """Return attachment content as an AnymailInboundMessage attachment part.
+
+        If the attachment dict includes inline content (``content`` bytes or
+        ``base64``-encoded string), use that directly without downloading.
+        Otherwise download from ``download_url``, applying the configured
+        timeout and (when same-host) Bearer authentication.
+        """
+        content_type = attachment.get("content_type", "application/octet-stream")
+        filename = attachment.get("filename")
+        content_id = attachment.get("content_id")
+
+        # Prefer inline content if present (avoids a network round-trip).
+        if "content" in attachment and attachment["content"] is not None:
+            content = attachment["content"]
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            return AnymailInboundMessage.construct_attachment(
+                content_type=content_type,
+                content=content,
+                filename=filename,
+                content_id=content_id,
+            )
+
+        if "base64" in attachment and attachment["base64"] is not None:
+            return AnymailInboundMessage.construct_attachment(
+                content_type=content_type,
+                content=attachment["base64"],
+                filename=filename,
+                content_id=content_id,
+                base64=True,
+            )
+
+        # Otherwise download from the provided URL.
+        url = attachment.get("download_url")
+        if not url:
+            raise AnymailConfigurationError(
+                "Resend inbound attachment is missing download_url"
+            )
+        url = self._resolve_url(url)
+        auth = self._is_same_host_as_api(url)
+        response = self._request(url, auth=auth)
+
+        # Prefer the response Content-Type header (which may include charset)
+        # over the attachment metadata field.
+        response_content_type = response.headers.get("Content-Type") or content_type
         return AnymailInboundMessage.construct_attachment(
-            content_type=content_type,
+            content_type=response_content_type,
             content=response.content,
-            filename=attachment.get("filename"),
-            content_id=attachment.get("content_id"),
+            filename=filename,
+            content_id=content_id,
         )
